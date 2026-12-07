@@ -158,10 +158,10 @@
   }
   button.secondary:hover{ background:var(--beige-soft); }
 
-  #conferenceWrap{
+  .conference-wrap{
     margin-bottom:24px;
   }
-  #conferenceWrap .conf-title{
+  .conference-wrap .conf-title{
     font-size:12px;
     text-transform:uppercase;
     letter-spacing:.04em;
@@ -270,13 +270,33 @@
     header h1{ font-size:24px; }
     #dropzone{ padding:40px 16px; }
   }
+
+  .bank-section{ margin-top:40px; }
+  .bank-section:first-of-type{ margin-top:0; }
+  .bank-title{
+    font-size:18px;
+    font-weight:600;
+    color:var(--navy);
+    margin:0 0 16px;
+    display:flex;
+    align-items:center;
+    gap:10px;
+  }
+  .bank-title .pill{
+    font-size:11.5px;
+    font-weight:600;
+    padding:3px 10px;
+    border-radius:999px;
+    background:var(--beige);
+    color:var(--brown-hover);
+  }
 </style>
 </head>
 <body>
 <div class="page">
   <header>
     <h1>Extrator de Fatura</h1>
-    <p>Envie o PDF da fatura Santander do mês. O app separa apenas os lançamentos da Rosa e gera uma planilha Excel pronta pra baixar.</p>
+    <p>Envie o PDF da fatura Santander e/ou Itaú do mês (pode soltar os dois de uma vez). O app separa apenas os lançamentos da Rosa e gera uma única planilha Excel, com uma aba para cada banco.</p>
   </header>
 
   <div class="card">
@@ -285,59 +305,30 @@
         <path d="M12 16V4M12 4L7 9M12 4l5 5" stroke-linecap="round" stroke-linejoin="round"/>
         <path d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
-      <div class="primary-text">Arraste o PDF aqui ou clique para escolher</div>
-      <div class="secondary-text">Apenas o PDF da fatura Santander · processado no seu navegador</div>
-      <input type="file" id="fileInput" accept="application/pdf">
+      <div class="primary-text">Arraste os PDFs aqui ou clique para escolher</div>
+      <div class="secondary-text">Faturas Santander e Itaú (um ou dois arquivos) · processado no seu navegador</div>
+      <input type="file" id="fileInput" accept="application/pdf" multiple>
     </div>
   </div>
 
   <div id="status"></div>
 
   <div id="results">
-    <div class="summary-bar">
-      <div class="summary-item">
-        <span class="label">Lançamentos da Rosa</span>
-        <span class="value" id="sumCount">0</span>
-      </div>
-      <div class="summary-item">
-        <span class="label">Cartões identificados</span>
-        <span class="value" id="sumCards">—</span>
-      </div>
-    </div>
-
-    <div id="conferenceWrap"></div>
-
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Cartão</th>
-            <th>Tipo</th>
-            <th>Parc.</th>
-            <th>Data</th>
-            <th>Descrição</th>
-            <th>Parcela</th>
-            <th class="num">R$</th>
-            <th class="num">US$</th>
-          </tr>
-        </thead>
-        <tbody id="tbody"></tbody>
-      </table>
-    </div>
+    <div id="sections"></div>
 
     <div class="actions-row">
       <button class="primary" id="downloadBtn">Baixar Excel</button>
-      <button class="secondary" id="resetBtn">Enviar outro PDF</button>
+      <button class="secondary" id="resetBtn">Limpar e enviar outros PDFs</button>
     </div>
   </div>
 
-  <footer>Nenhum dado sai do seu navegador — o PDF é processado localmente.</footer>
+  <footer>Nenhum dado sai do seu navegador — os PDFs são processados localmente.</footer>
 </div>
 
 <script>
 pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 
-// ---------- Parsing core ----------
+// ---------- Utilidades de leitura de PDF ----------
 
 function splitItem(it) {
   const text = it.text;
@@ -378,9 +369,50 @@ function rowWords(group) {
   return tokens.map(t => t.text);
 }
 
+// Agrupa itens de uma coluna em linhas (top parecido) e devolve o array de palavras de cada linha, de cima pra baixo.
+function columnRows(items) {
+  const sorted = items.slice().sort((a, b) => a.top - b.top || a.x - b.x);
+  const rows = [];
+  for (const it of sorted) {
+    let row = rows.find(r => Math.abs(r.top - it.top) < 2.5);
+    if (!row) { row = { top: it.top, items: [] }; rows.push(row); }
+    row.items.push(it);
+  }
+  rows.sort((a, b) => a.top - b.top);
+  for (const r of rows) r.items.sort((a, b) => a.x - b.x);
+  return rows.map(r => rowWords(r.items)).filter(w => w.length > 0);
+}
+
+async function loadPdf(file) {
+  const buf = await file.arrayBuffer();
+  const doc = await pdfjsLib.getDocument({ data: buf }).promise;
+  const pages = [];
+  let fullText = '';
+  for (let p = 1; p <= doc.numPages; p++) {
+    const page = await doc.getPage(p);
+    const viewport = page.getViewport({ scale: 1 });
+    const content = await page.getTextContent();
+    const items = content.items.map(it => ({
+      text: it.str, x: it.transform[4], width: it.width, top: viewport.height - it.transform[5],
+    })).filter(it => it.text.trim() !== '');
+    pages.push(items);
+    fullText += ' ' + items.map(i => i.text).join(' ');
+  }
+  return { pages, fullText };
+}
+
+function detectBank(fullText) {
+  if (/banco\s+ita[úu]|ita[úu]\s+unibanco/i.test(fullText)) return 'itau';
+  if (/santander/i.test(fullText)) return 'santander';
+  return null;
+}
+
 const DATE_RE = /^\d{1,2}\/\d{1,2}$/;
 const NUM_RE = /^\d{1,2}$/;
 const CUR_RE = /^-?[\d.]*\d,\d{2}$/;
+
+// ---------- Santander ----------
+
 const TITULAR_RE = /^@?\s*(.+?)\s*-\s*(\d{4})\s*XXXX\s*XXXX\s*(\d{4})$/;
 
 function classifyRow(words) {
@@ -418,41 +450,18 @@ function classifyRow(words) {
   return { type: 'unknown' };
 }
 
-async function extractItems(file) {
-  const buf = await file.arrayBuffer();
-  const doc = await pdfjsLib.getDocument({ data: buf }).promise;
-
-  let events = [];
-  for (let p = 1; p <= doc.numPages; p++) {
-    const page = await doc.getPage(p);
-    const viewport = page.getViewport({ scale: 1 });
-    const content = await page.getTextContent();
-    const items = content.items.map(it => ({
-      text: it.str, x: it.transform[4], width: it.width, top: viewport.height - it.transform[5],
-    })).filter(it => it.text.trim() !== '');
-
+function parseSantander(pages) {
+  const events = [];
+  for (const items of pages) {
     for (const side of ['left', 'right']) {
       const filtered = items.filter(i => side === 'left' ? i.x < 270 : i.x >= 270);
-      filtered.sort((a, b) => a.top - b.top || a.x - b.x);
-      let rows = [];
-      for (const it of filtered) {
-        let row = rows.find(r => Math.abs(r.top - it.top) < 2.5);
-        if (!row) { row = { top: it.top, items: [] }; rows.push(row); }
-        row.items.push(it);
-      }
-      rows.sort((a, b) => a.top - b.top);
-      for (const r of rows) r.items.sort((a, b) => a.x - b.x);
-      for (const r of rows) {
-        const words = rowWords(r.items);
-        if (words.length === 0) continue;
-        events.push(classifyRow(words));
-      }
+      for (const words of columnRows(filtered)) events.push(classifyRow(words));
     }
   }
 
   let curTitular = null, curSub = null;
-  let items_ = [];
-  let totals_ = [];
+  const items_ = [];
+  const totals_ = [];
   for (const ev of events) {
     if (ev.type === 'end') break;
     if (ev.type === 'titular') { curTitular = { nome: ev.nome, final: ev.final }; curSub = null; continue; }
@@ -462,6 +471,7 @@ async function extractItems(file) {
         titular: curTitular.nome,
         cartaoFinal: curTitular.final,
         tipo: curSub || '',
+        compra: ev.compra,
         data: ev.data,
         descricao: ev.descricao,
         parcela: ev.parcela,
@@ -473,12 +483,86 @@ async function extractItems(file) {
       totals_.push({ titular: curTitular.nome, cartaoFinal: curTitular.final, valorImpresso: ev.valor });
     }
   }
-  return { items: items_, totals: totals_ };
+  const rosaItems = items_.filter(i => i.titular.toUpperCase().startsWith('ROSA'));
+  const rosaTotals = totals_.filter(t => t.titular.toUpperCase().startsWith('ROSA'));
+  return { items: rosaItems, totals: rosaTotals };
 }
+
+// ---------- Itaú ----------
+// Layout: página de "Lançamentos" em duas colunas (esquerda x<340, direita x>=340).
+// Cada titular tem um bloco "Nome" + "DATA ESTABELECIMENTO VALOR EM R$" + lançamentos (2 linhas cada:
+// 1ª = data, descrição [parcela], valor; 2ª = categoria + cidade) + "Lançamentos no cartão <subtotal>".
+// Um bloco pode continuar na coluna da direita sem repetir o nome (continua o titular anterior).
+
+function parseItau(pages) {
+  const ITAU_SPLIT_X = 340;
+  const ITAU_MIN_X = 125;   // descarta rodapés/margem esquerda (telefones etc.)
+  const items = [];
+  const totals = [];
+  let sec = null;           // 'pag' | 'lanc' | 'futuro' | null
+  let holder = null;
+  let expectHolder = false;
+  let current = null;
+
+  for (const pageItems of pages) {
+    const page = pageItems.filter(i => i.x >= ITAU_MIN_X);
+    for (const side of ['left', 'right']) {
+      const col = page.filter(i => side === 'left' ? i.x < ITAU_SPLIT_X : i.x >= ITAU_SPLIT_X);
+      for (let words of columnRows(col)) {
+        // marcadores de letra solta ao lado dos totais ("P Total...", "L Total...")
+        if (words.length > 1 && /^[A-Z=+]$/.test(words[0]) && /^Total/.test(words[1])) words = words.slice(1);
+        const joined = words.join(' ');
+
+        if (/^Pagamentos efetuados/.test(joined)) { sec = 'pag'; current = null; continue; }
+        if (/^Lançamentos: compras e saques/.test(joined)) { sec = 'lanc'; expectHolder = true; current = null; continue; }
+        if (/^Compras parceladas/.test(joined)) { sec = 'futuro'; current = null; continue; }
+        if (/^Total dos lançamentos atuais/.test(joined)) { sec = null; current = null; continue; }
+        if (sec !== 'lanc') continue;
+
+        const mTot = /^Lançamentos no cartão\s+(-?[\d.]*\d,\d{2})$/.exec(joined);
+        if (mTot) {
+          if (holder) totals.push({ titular: holder, valorImpresso: mTot[1] });
+          expectHolder = true; current = null; continue;
+        }
+        if (words[0] === 'DATA') { expectHolder = false; current = null; continue; }
+        if (expectHolder) { holder = joined.replace(/\s+/g, ' ').trim(); expectHolder = false; current = null; continue; }
+
+        if (DATE_RE.test(words[0]) && holder) {
+          const rest = words.slice(1);
+          let rs = '';
+          if (rest.length && CUR_RE.test(rest[rest.length - 1])) rs = rest.pop();
+          let parcela = '';
+          if (rest.length && /^\d{2}\/\d{2}$/.test(rest[rest.length - 1])) parcela = rest.pop();
+          current = { titular: holder, data: words[0], descricao: rest.join(' '), parcela, rs, categoria: '', local: '' };
+          items.push(current);
+          continue;
+        }
+        if (current && !current.categoria) {
+          const m = /^(\S+)\s*(.*)$/.exec(joined);
+          current.categoria = m[1];
+          current.local = m[2];
+        }
+      }
+    }
+  }
+  const rosaItems = items.filter(i => i.titular.toUpperCase().startsWith('ROSA'));
+  const rosaTotals = totals.filter(t => t.titular.toUpperCase().startsWith('ROSA'));
+  return { items: rosaItems, totals: rosaTotals };
+}
+
+// ---------- Helpers ----------
 
 function toNumber(v) {
   if (!v) return 0;
   return parseFloat(v.replace(/\./g, '').replace(',', '.')) || 0;
+}
+
+function toCurrency(n) {
+  return 'R$ ' + n.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
 function tipoTagClass(tipo) {
@@ -487,17 +571,155 @@ function tipoTagClass(tipo) {
   return 'tag-pagamento';
 }
 
-// ---------- UI wiring ----------
+// negSum: soma dos estornos (valores negativos) listados em Parcelamentos/Despesas.
+// O total impresso do Santander às vezes não os desconta; nesse caso mostramos o motivo da diferença.
+function confRow(label, computed, printed, negSum) {
+  let badge;
+  if (printed === null) {
+    badge = `<span class="conf-badge na">sem total impresso</span>`;
+  } else if (Math.abs(printed - computed) < 0.01) {
+    badge = `<span class="conf-badge ok">✓ confere</span>`;
+  } else if (negSum && Math.abs(printed - (computed - negSum)) < 0.01) {
+    badge = `<span class="conf-badge na">≈ confere sem o estorno de ${toCurrency(Math.abs(negSum))}</span>`;
+  } else {
+    badge = `<span class="conf-badge warn">⚠ diferença de ${toCurrency(Math.abs(printed - computed))}</span>`;
+  }
+  const printedText = printed === null ? '—' : toCurrency(printed);
+  return `
+    <div class="conf-row">
+      <span class="conf-card">${esc(label)}</span>
+      <span class="conf-values">calculado ${toCurrency(computed)} · fatura ${printedText}</span>
+      ${badge}
+    </div>`;
+}
+
+// ---------- Renderização ----------
+
+function renderSantander(items, totals) {
+  const cards = new Set();
+  const computedByCard = {};
+  const negByCard = {};
+  let rowsHtml = '';
+  for (const it of items) {
+    cards.add(it.cartaoFinal);
+    if (it.tipo !== 'Pagamento e Demais Créditos') {
+      const v = toNumber(it.rs);
+      computedByCard[it.cartaoFinal] = (computedByCard[it.cartaoFinal] || 0) + v;
+      if (v < 0) negByCard[it.cartaoFinal] = (negByCard[it.cartaoFinal] || 0) + v;
+    }
+    rowsHtml += `
+      <tr>
+        <td>${esc(it.cartaoFinal)}</td>
+        <td><span class="tag ${tipoTagClass(it.tipo)}">${esc(it.tipo)}</span></td>
+        <td>${esc(it.compra)}</td>
+        <td>${esc(it.data)}</td>
+        <td class="desc">${esc(it.descricao)}</td>
+        <td>${esc(it.parcela)}</td>
+        <td class="num">${esc(it.rs)}</td>
+        <td class="num">${esc(it.us)}</td>
+      </tr>`;
+  }
+  const conf = Array.from(cards).map(c => {
+    const entry = totals.find(t => t.cartaoFinal === c);
+    return confRow('final ' + c, computedByCard[c] || 0, entry ? toNumber(entry.valorImpresso) : null, negByCard[c] || 0);
+  }).join('');
+  return sectionHtml({
+    title: 'Santander',
+    count: items.length,
+    cardsLabel: 'Cartões identificados',
+    cardsValue: Array.from(cards).map(c => 'final ' + c).join(' · '),
+    confTitle: 'Conferência com o "VALOR TOTAL" impresso na fatura (Parcelamentos + Despesas)',
+    conf,
+    head: ['Cartão', 'Tipo', 'Parc.', 'Data', 'Descrição', 'Parcela', ['R$', true], ['US$', true]],
+    rowsHtml,
+  });
+}
+
+function renderItau(items, totals) {
+  const holders = Array.from(new Set(items.map(i => i.titular)));
+  let rowsHtml = '';
+  for (const it of items) {
+    rowsHtml += `
+      <tr>
+        <td>${esc(it.titular)}</td>
+        <td>${esc(it.data)}</td>
+        <td class="desc">${esc(it.descricao)}</td>
+        <td>${esc(it.parcela)}</td>
+        <td>${esc(it.categoria)}</td>
+        <td>${esc(it.local)}</td>
+        <td class="num">${esc(it.rs)}</td>
+      </tr>`;
+  }
+  const conf = holders.map(h => {
+    const computed = items.filter(i => i.titular === h).reduce((s, i) => s + toNumber(i.rs), 0);
+    const entry = totals.find(t => t.titular === h);
+    return confRow(h, computed, entry ? toNumber(entry.valorImpresso) : null);
+  }).join('');
+  return sectionHtml({
+    title: 'Itaú',
+    count: items.length,
+    cardsLabel: 'Titular identificado',
+    cardsValue: holders.join(' · '),
+    confTitle: 'Conferência com o "Lançamentos no cartão" impresso na fatura',
+    conf,
+    head: ['Titular', 'Data', 'Descrição', 'Parcela', 'Categoria', 'Local', ['R$', true]],
+    rowsHtml,
+  });
+}
+
+function sectionHtml(o) {
+  const ths = o.head.map(h => Array.isArray(h) ? `<th class="num">${h[0]}</th>` : `<th>${h}</th>`).join('');
+  return `
+    <section class="bank-section">
+      <h2 class="bank-title">${o.title}</h2>
+      <div class="summary-bar">
+        <div class="summary-item">
+          <span class="label">Lançamentos da Rosa</span>
+          <span class="value">${o.count}</span>
+        </div>
+        <div class="summary-item">
+          <span class="label">${o.cardsLabel}</span>
+          <span class="value">${esc(o.cardsValue) || '—'}</span>
+        </div>
+      </div>
+      <div class="conference-wrap">
+        <div class="conf-title">${o.confTitle}</div>
+        <div class="conf-list">${o.conf}</div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>${ths}</tr></thead>
+          <tbody>${o.rowsHtml}</tbody>
+        </table>
+      </div>
+    </section>`;
+}
+
+// ---------- UI ----------
 
 const dropzone = document.getElementById('dropzone');
 const fileInput = document.getElementById('fileInput');
 const statusEl = document.getElementById('status');
 const resultsEl = document.getElementById('results');
-const tbody = document.getElementById('tbody');
+const sectionsEl = document.getElementById('sections');
 const downloadBtn = document.getElementById('downloadBtn');
 const resetBtn = document.getElementById('resetBtn');
 
-let currentRosaItems = [];
+// Guarda o resultado mais recente de cada banco
+const state = { santander: null, itau: null };
+
+function setStatus(msg, isError) {
+  statusEl.textContent = msg;
+  statusEl.className = isError ? 'error' : '';
+}
+
+function renderAll() {
+  let html = '';
+  if (state.santander) html += renderSantander(state.santander.items, state.santander.totals);
+  if (state.itau) html += renderItau(state.itau.items, state.itau.totals);
+  sectionsEl.innerHTML = html;
+  resultsEl.style.display = (state.santander || state.itau) ? 'block' : 'none';
+}
 
 dropzone.addEventListener('click', () => fileInput.click());
 dropzone.addEventListener('dragover', e => { e.preventDefault(); dropzone.classList.add('dragover'); });
@@ -505,123 +727,87 @@ dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover
 dropzone.addEventListener('drop', e => {
   e.preventDefault();
   dropzone.classList.remove('dragover');
-  if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+  if (e.dataTransfer.files.length) handleFiles(Array.from(e.dataTransfer.files));
 });
 fileInput.addEventListener('change', () => {
-  if (fileInput.files.length) handleFile(fileInput.files[0]);
+  if (fileInput.files.length) handleFiles(Array.from(fileInput.files));
+  fileInput.value = '';
 });
 resetBtn.addEventListener('click', () => {
+  state.santander = null;
+  state.itau = null;
+  sectionsEl.innerHTML = '';
   resultsEl.style.display = 'none';
-  statusEl.textContent = '';
-  statusEl.className = '';
+  setStatus('', false);
   fileInput.value = '';
-  currentRosaItems = [];
 });
 
-async function handleFile(file) {
-  if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-    statusEl.textContent = 'Envie um arquivo PDF.';
-    statusEl.className = 'error';
-    return;
-  }
-  statusEl.className = '';
-  statusEl.textContent = 'Lendo a fatura…';
-  resultsEl.style.display = 'none';
-  try {
-    const { items: allItems, totals: allTotals } = await extractItems(file);
-    const rosaItems = allItems.filter(i => i.titular.toUpperCase().startsWith('ROSA'));
-    const rosaTotals = allTotals.filter(t => t.titular.toUpperCase().startsWith('ROSA'));
-    if (rosaItems.length === 0) {
-      statusEl.textContent = 'Não encontrei lançamentos da Rosa nesse PDF. Confira se é a fatura certa.';
-      statusEl.className = 'error';
-      return;
+async function handleFiles(files) {
+  const errors = [];
+  setStatus('Lendo a(s) fatura(s)…', false);
+  for (const file of files) {
+    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+      errors.push(`"${file.name}" não é um PDF.`);
+      continue;
     }
-    currentRosaItems = rosaItems;
-    renderResults(rosaItems, rosaTotals);
-    statusEl.textContent = '';
-  } catch (err) {
-    console.error(err);
-    statusEl.textContent = 'Não consegui ler esse PDF. Tente novamente ou confira o arquivo.';
-    statusEl.className = 'error';
-  }
-}
-
-function toCurrency(n) {
-  return 'R$ ' + n.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-
-function renderResults(items, totals) {
-  tbody.innerHTML = '';
-  const cards = new Set();
-  const computedByCard = {};
-  for (const it of items) {
-    cards.add(it.cartaoFinal);
-    if (it.tipo !== 'Pagamento e Demais Créditos') {
-      computedByCard[it.cartaoFinal] = (computedByCard[it.cartaoFinal] || 0) + toNumber(it.rs);
+    try {
+      const { pages, fullText } = await loadPdf(file);
+      const bank = detectBank(fullText);
+      if (!bank) {
+        errors.push(`Não reconheci "${file.name}" como fatura Santander ou Itaú.`);
+        continue;
+      }
+      const result = bank === 'itau' ? parseItau(pages) : parseSantander(pages);
+      if (result.items.length === 0) {
+        errors.push(`Não encontrei lançamentos da Rosa em "${file.name}" (${bank === 'itau' ? 'Itaú' : 'Santander'}). Confira se é a fatura certa.`);
+        continue;
+      }
+      state[bank] = result;
+    } catch (err) {
+      console.error(err);
+      errors.push(`Não consegui ler "${file.name}". Tente novamente ou confira o arquivo.`);
     }
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td>${it.cartaoFinal}</td>
-      <td><span class="tag ${tipoTagClass(it.tipo)}">${it.tipo}</span></td>
-      <td>${it.compra || ''}</td>
-      <td>${it.data}</td>
-      <td class="desc">${it.descricao}</td>
-      <td>${it.parcela}</td>
-      <td class="num">${it.rs}</td>
-      <td class="num">${it.us}</td>
-    `;
-    tbody.appendChild(tr);
   }
-  document.getElementById('sumCount').textContent = items.length;
-  document.getElementById('sumCards').textContent = Array.from(cards).map(c => 'final ' + c).join(' · ');
-
-  const confWrap = document.getElementById('conferenceWrap');
-  const rowsHtml = Array.from(cards).map(cardFinal => {
-    const computed = computedByCard[cardFinal] || 0;
-    const printedEntry = totals.find(t => t.cartaoFinal === cardFinal);
-    const printed = printedEntry ? toNumber(printedEntry.valorImpresso) : null;
-    let badge;
-    if (printed === null) {
-      badge = `<span class="conf-badge na">sem total impresso</span>`;
-    } else if (Math.abs(printed - computed) < 0.01) {
-      badge = `<span class="conf-badge ok">✓ confere</span>`;
-    } else {
-      badge = `<span class="conf-badge warn">⚠ diferença de ${toCurrency(Math.abs(printed - computed))}</span>`;
-    }
-    const printedText = printed === null ? '—' : toCurrency(printed);
-    return `
-      <div class="conf-row">
-        <span class="conf-card">final ${cardFinal}</span>
-        <span class="conf-values">calculado ${toCurrency(computed)} · fatura ${printedText}</span>
-        ${badge}
-      </div>`;
-  }).join('');
-  confWrap.innerHTML = `
-    <div class="conf-title">Conferência com o "VALOR TOTAL" impresso na fatura (Parcelamentos + Despesas)</div>
-    <div class="conf-list">${rowsHtml}</div>
-  `;
-
-  resultsEl.style.display = 'block';
+  renderAll();
+  if (errors.length) setStatus(errors.join(' '), true);
+  else setStatus('', false);
 }
 
 downloadBtn.addEventListener('click', () => {
-  if (!currentRosaItems.length) return;
-  const rows = currentRosaItems.map(it => ({
-    'Cartão (final)': it.cartaoFinal,
-    'Tipo': it.tipo,
-    'Parcelas': it.compra,
-    'Data': it.data,
-    'Descrição': it.descricao,
-    'Parcela': it.parcela,
-    'R$': toNumber(it.rs),
-    'US$': toNumber(it.us),
-  }));
-  const ws = XLSX.utils.json_to_sheet(rows);
-  ws['!cols'] = [
-    { wch: 14 }, { wch: 24 }, { wch: 9 }, { wch: 9 }, { wch: 38 }, { wch: 9 }, { wch: 12 }, { wch: 10 }
-  ];
+  if (!state.santander && !state.itau) return;
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Fatura - Rosa');
+
+  if (state.santander) {
+    const rows = state.santander.items.map(it => ({
+      'Cartão (final)': it.cartaoFinal,
+      'Tipo': it.tipo,
+      'Parcelas': it.compra,
+      'Data': it.data,
+      'Descrição': it.descricao,
+      'Parcela': it.parcela,
+      'R$': toNumber(it.rs),
+      'US$': toNumber(it.us),
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    ws['!cols'] = [{ wch: 14 }, { wch: 24 }, { wch: 9 }, { wch: 9 }, { wch: 38 }, { wch: 9 }, { wch: 12 }, { wch: 10 }];
+    XLSX.utils.book_append_sheet(wb, ws, 'Santander');
+  }
+
+  if (state.itau) {
+    const rows = state.itau.items.map(it => ({
+      'Titular': it.titular,
+      'Data': it.data,
+      'Descrição': it.descricao,
+      'Parcela': it.parcela,
+      'Categoria': it.categoria,
+      'Local': it.local,
+      'R$': toNumber(it.rs),
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    ws['!cols'] = [{ wch: 18 }, { wch: 9 }, { wch: 38 }, { wch: 9 }, { wch: 16 }, { wch: 24 }, { wch: 12 }];
+    XLSX.utils.book_append_sheet(wb, ws, 'Itaú');
+  }
+
   const today = new Date();
   const stamp = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
   XLSX.writeFile(wb, `fatura-rosa-${stamp}.xlsx`);
